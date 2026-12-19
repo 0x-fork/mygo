@@ -207,6 +207,12 @@ st.OnInput = func(ev editor.InputEvent) bool {
   after a line's first start: as far in as the line (`WrapIndentSame`, the
   default), at the left edge (`WrapIndentNone`), or a level deeper
   (`WrapIndentDeeper`).
+- `TextAlign` places the rows of lines in that width: `style.Start` (the
+  default), `style.Center` or `style.End`, as a word processor aligns
+  paragraphs; `style.SpaceBetween` justifies them, widening the spaces
+  between the words of each row of a wrapped line but its last, and not of
+  a row with right-to-left text. The spaces a row ends with do not count, a row wider than the room stays at the
+  start, and indent guides show only at the start.
 - `LineNumbers` (`LineNumbersOn`, `LineNumbersRelative`, `LineNumbersOff`),
   `GutterDigits` (3 when zero), `GutterPadding` (the space between the
   gutter and the text: 4 DIPs with a gutter and 8 without when zero, none
