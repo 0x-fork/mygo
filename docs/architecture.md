@@ -4395,10 +4395,16 @@ closed window is retained.
   calls), added to the tags of `GOFLAGS`, unless `-debug` or
   `MYGO_INSPECTOR=1`.
 - **Automation.** `plugins/automation` drives the app from another
-  process over a Unix domain socket (`MYGO_AUTOMATION`), gated with the
-  inspector. Core gives it one hook: the plugin's `init` sets
-  `surface.Automate` only when the variable is set, and `ui`'s
-  `AttachContent` (`windowHost.automate`, empty under
+  process over a Unix domain socket, gated with the inspector. On desktops
+  the plugin sets `surface.Automate` in `init` and listens at `App.WhenReady`.
+  With no explicit `MYGO_AUTOMATION` it publishes a JSON record and names
+  both record and socket for the PID and launch time. They share a private
+  directory unless the socket needs a shorter path (`internal/automationdiscovery`).
+  `mygo-automation list` and `open --pid` check the PID and launch time
+  against the listener's `instance` reply, which needs no UI
+  thread. An explicit socket stays out of discovery. Core gives the plugin
+  one hook, `surface.Automate`. The UI's `AttachContent`
+  (`windowHost.automate`, empty under
   `mygo_noinspector`) hands it each window's `surface.Conn` and a
   `surface.Automated`, which reads the last frame's access tree with
   the elements' keys (`Element.Key` / `nodeExt.key`, and row keys of `For` and virtual lists), tells
