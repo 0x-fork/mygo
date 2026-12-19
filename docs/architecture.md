@@ -4597,6 +4597,32 @@ closed window is retained.
     for the surface, which scrolls the content as over its own elements;
     a touchpad's pinch, the wheel by less than a notch with Ctrl held,
     still goes to the page, as pinches do on the other platforms.
+    WebView2 draws no more of a view than about 16k pixels (the GPU's
+    largest texture), and leaves the rest blank: a page with
+    `ScrollToContainer` taller than `tallestPage` (8192 pixels) lays out
+    that tall, its band, and is scrolled to the part of the view that
+    shows, from the first, as the page could scroll itself. `bandScript`
+    does it in the world of `keys.js` of each document of the web view:
+    Go asks it for a band through the DevTools protocol, in that world,
+    which it learns from what the script first tells, and the script
+    tells where the page is through a binding of that world alone, once
+    the page drew there, whenever the page moved, as it grew or shrank.
+    The view shows the page from where it told, never from where it was
+    asked to be, and no call waits on the page. As the part shown nears an
+    edge of the band, the page is asked once for the band with the part
+    in its middle (`nextBand`): a page too short for it stops as near as
+    it can, and goes on to it as it grows, which the script looks for in
+    the frame after a change of the DOM, a load, fonts, a transition or
+    an animation ending, or a resize, content overflowing a body of
+    `height: 100%` included. The band is in the page's pixels, which a
+    transform of the content scales. Its vertical overflow is hidden, as
+    a page as tall as its view has nothing to scroll: no scroll bar, and
+    `keys.js` leaves the keys that scroll to the content. It goes back to
+    its band when it scrolls itself, as to show the match of a find. The
+    script hears of the page loading and scrolling as these events go down
+    to the document, which the page cannot stop. Once the view is no
+    taller than `tallestPage`, the page is put back at its top and left to
+    its own overflow and scrolling, as one that never had a band.
     WebView2 tells of no key a page leaves unhandled: `keys.js`, built
     from `packages/bridge/src/keys-world.ts`, runs in an isolated world of
     each document of the web view, frames in its process included
