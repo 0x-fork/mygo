@@ -3071,26 +3071,21 @@ one read buffer plus the resulting peaks. The decoded frame count gives
 the exact end of the waveform even with an unknown length or partial
 last group.
 
-Up to one source frame an output frame, a voice interpolates with a
-Catmull-Rom spline. Faster (a sound above the output's rate, or one sped
-up), a spline would fold what is above the output's Nyquist frequency back
-below it, so the voice interpolates
-with a Kaiser-windowed sinc (`audio/resample.go`), a low-pass at the
-output's rate: 32 output frames either side, -6 dB at 0.458 of it, flat
-to 0.417 and 80 dB down from half of it, as many times wider in source frames,
-and its cutoff as many times lower, as the source is faster. Its weights
-are a bank the voice computes when its step changes, for 128 phases an
-output frame (fewer source frames apart, the faster), from a table of the
-kernel made once; it interpolates between the two phases either side, so a
-frame costs two multiply-adds a source frame and channel, about 1% of a
-core at 96 kHz. Past 8 source frames an output frame, the kernel stops at
-256 frames either side: its window narrows to those, and its cutoff comes
-down so that its stopband still starts at half the output's rate, as far
-as it can (to 48× it does). The voice keeps the frames around where it is
-in a ring of
-512, stored twice over so that its kernel's are in a row, and reads its
-source as far ahead as the interpolation reaches; `Position` stays where
-the output is, not where the voice read to, and a seek clears the ring.
+At 1× a voice on a source frame plays it directly if the rates match.
+For different rates, voices share a table of Kaiser-windowed sinc kernels
+(`audio/resample.go`), one per phase of the reduced rate ratio, up to 640
+phases. The mixer advances by the whole part of the step and adds its
+remainder to the phase, carrying one frame when the phase wraps.
+
+At other speeds, or when the table cannot represent the current position
+or rate ratio, the voice interpolates weights from a shared sinc kernel.
+For phases that repeat every one, two or four frames, it caches up to 256
+pairs of weights and the normalization factors for one buffer, checking
+the exact phase before each reuse. Wider kernels are evaluated per frame.
+If a kernel would exceed 512 source frames on each side, the voice caps
+its reach and adjusts the cutoff. It keeps 1,024 source frames in a ring,
+stored twice over so the kernel reads a contiguous slice, and reads ahead
+as far as the kernel reaches. A seek clears the ring.
 
 A player that preserves pitch (`SetPreservesPitch`) gets a stretcher
 (`audio/stretch.go`) between its source and its resampler, which then
