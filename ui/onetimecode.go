@@ -193,6 +193,14 @@ func (t *OneTimeCodeElement) Masked[V BoolValue](v V) *OneTimeCodeElement {
 	return t
 }
 
+// Autofill sets what the system offers to fill the field with:
+// AutofillOneTimeCode, a code from a message, by default. AutofillNone
+// offers nothing, as for a PIN the user chose, which no message holds.
+func (t *OneTimeCodeElement) Autofill(k AutofillKind) *OneTimeCodeElement {
+	t.code.ed.traits.Autofill = k
+	return t
+}
+
 // OnComplete runs fn with the code as an edit of the user's fills the
 // last box: as typing or a paste fills it, and as a whole code is pasted
 // or filled in again. A value the app sets does not run it.
