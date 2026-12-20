@@ -825,6 +825,7 @@ func (f *fingers) dismissKeyboardOnPan(x, y float32) {
 func (f *fingers) pressNow() {
 	e, t := f.e, &f.t
 	p := Point{t.x0, t.y0}
+	e.ptr = PointerTouch
 	e.pointerMoved(p, e.mods)
 	e.pointerDown(p, 0, max(t.clicks, 1), e.mods)
 }
@@ -1053,8 +1054,9 @@ func (f *fingers) atStart(id nodeID, axis panAxes) bool {
 func (f *fingers) pressOn(id nodeID) {
 	e, t := f.e, &f.t
 	p := Point{t.x0, t.y0}
-	e.pointer, e.pointerIn = p, true
+	e.ptr, e.pointer, e.pointerIn = PointerTouch, p, true
 	e.pressed, e.pressButton = id, 0
+	e.pressAt, e.pressBy = p, PointerTouch
 	e.setState(id, statePressed, true)
 	e.pointerTo(id, PointerPress, p, 0, 1)
 }
