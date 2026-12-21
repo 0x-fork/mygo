@@ -93,6 +93,7 @@ const (
 
 // AppKit's.
 const (
+	spiWantsKeyDownForEvent   = ""
 	spiCornerRadius           = ""
 	spiSetForceMainAppearance = ""
 	spiHasActiveAppearance    = ""
