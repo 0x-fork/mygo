@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"cmp"
 	"context"
 	"crypto/ed25519"
@@ -19,11 +20,46 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/egoist/mygo/internal/update"
 	"github.com/egoist/mygo/internal/update/pq"
+	kflate "github.com/klauspost/compress/flate"
+	kgzip "github.com/klauspost/compress/gzip"
 )
+
+var kgzipPool sync.Pool
+
+type pooledGzipReader struct {
+	*kgzip.Reader
+}
+
+func (p *pooledGzipReader) Close() error {
+	err := p.Reader.Close()
+	kgzipPool.Put(p.Reader)
+	return err
+}
+
+func init() {
+	update.NewFlateWriter = func(w io.Writer, level int) (update.FlateWriter, error) {
+		return kflate.NewWriter(w, level)
+	}
+	update.NewGzipReader = func(r io.Reader) (io.ReadCloser, error) {
+		if gr, ok := kgzipPool.Get().(*kgzip.Reader); ok {
+			if err := gr.Reset(r); err != nil {
+				kgzipPool.Put(gr)
+				return nil, err
+			}
+			return &pooledGzipReader{gr}, nil
+		}
+		gr, err := kgzip.NewReader(r)
+		if err != nil {
+			return nil, err
+		}
+		return &pooledGzipReader{gr}, nil
+	}
+}
 
 // Signed updates (mygo.Updater): `mygo keygen` creates the key pair,
 // `mygo build` signs an archive of each platform's app with the private key
@@ -485,15 +521,6 @@ func writeDeltas(c *Config, key *signingKeys, stage, target string, entries []st
 	bases = bases[:min(len(bases), n)]
 	m.Previous = bases[:min(len(bases), n-1)]
 
-	// The work sits in the stage, not the system temp directory: the archives
-	// it unpacks hold the app of an earlier version, whose executable an
-	// antivirus holds under quarantine when it reads it from %TEMP%, failing
-	// the read and with it that version's delta.
-	work, err := os.MkdirTemp(stage, ".delta-")
-	if err != nil {
-		return nil, err
-	}
-	defer os.RemoveAll(work)
 	// The app as the delta has it: inside the bundle on macOS.
 	newDir, newEntries := stage, entries
 	var executables []string
@@ -507,29 +534,100 @@ func writeDeltas(c *Config, key *signingKeys, stage, target string, entries []st
 			executables = []string{"Contents/MacOS/" + name}
 		}
 	}
+
+	// Preload the new version concurrently with downloading the earlier
+	// archives so all delta workers share its bytes, hashes, and lazily
+	// cached compressed blobs without waiting sequentially.
+	var (
+		deltaTarget *update.DeltaTarget
+		targetErr   error
+		targetReady = make(chan struct{})
+	)
+	go func() {
+		defer close(targetReady)
+		deltaTarget, targetErr = update.LoadDeltaTarget(c.Version, newDir, newEntries, executables...)
+	}()
+	getTarget := func() (*update.DeltaTarget, error) {
+		<-targetReady
+		return deltaTarget, targetErr
+	}
+
+	type deltaResult struct {
+		name    string
+		path    string
+		escaped bool
+		delta   update.Delta
+		err     error
+		skipped bool
+	}
+	results := make([]deltaResult, len(bases))
 	get := c.archiveGetter()
-	var files []string
+	var workDirOnce sync.Once
+	var workDir string
+	var workDirErr error
+	getWorkDir := func() (string, error) {
+		workDirOnce.Do(func() {
+			// The work sits in the stage, not the system temp directory: the archives
+			// it unpacks hold the app of an earlier version, whose executable an
+			// antivirus holds under quarantine when it reads it from %TEMP%, failing
+			// the read and with it that version's delta.
+			workDir, workDirErr = os.MkdirTemp(stage, ".delta-")
+		})
+		return workDir, workDirErr
+	}
+	defer func() {
+		if workDir != "" {
+			os.RemoveAll(workDir)
+		}
+	}()
+
+	var wg sync.WaitGroup
 	for i, base := range bases {
 		name := c.slug() + "-" + base.Version + "-to-" + c.Version + "-" + target + ".delta"
 		path, inside := deltaPath(stage, name)
 		if !inside {
-			warnf("No delta update from %s for %s: its delta path escapes the staging directory", base.Version, target)
+			results[i] = deltaResult{name: name, escaped: true}
 			continue
 		}
-		d, err := writeDelta(get, key, base, filepath.Join(work, strconv.Itoa(i)), path, update.File{App: c.Identifier, Target: target, Version: c.Version}, newDir, newEntries, executables)
+		wg.Add(1)
+		go func(idx int, base update.Archive, name, path string) {
+			defer wg.Done()
+			d, err := writeDelta(get, key, base, idx, getWorkDir, path, update.File{App: c.Identifier, Target: target, Version: c.Version}, getTarget, newEntries == nil)
+			if err != nil {
+				results[idx] = deltaResult{name: name, path: path, err: err}
+				return
+			}
+			if d.Size >= m.Size {
+				os.Remove(path)
+				results[idx] = deltaResult{name: name, path: path, delta: d, skipped: true}
+				return
+			}
+			results[idx] = deltaResult{name: name, path: path, delta: d}
+		}(i, base, name, path)
+	}
+	wg.Wait()
+	if _, err := getTarget(); err != nil {
+		return nil, err
+	}
+
+	var files []string
+	for i, base := range bases {
+		res := results[i]
 		switch {
-		case err != nil:
-			warnf("No delta update from %s for %s: %v", base.Version, target, err)
+		case res.escaped:
+			warnf("No delta update from %s for %s: its delta path escapes the staging directory", base.Version, target)
 			continue
-		case d.Size >= m.Size:
-			os.Remove(path)
+		case res.err != nil:
+			warnf("No delta update from %s for %s: %v", base.Version, target, res.err)
+			continue
+		case res.skipped:
 			logf("No delta update from %s for %s: it is not smaller than the archive", base.Version, target)
 			continue
 		}
-		d.URL = c.updateFile(name, false)
-		m.Deltas = append(m.Deltas, d)
-		files = append(files, path)
-		logf("Made the delta update from %s for %s: %s, instead of %s", base.Version, target, formatSize(d.Size), formatSize(m.Size))
+		res.delta.URL = c.updateFile(res.name, false)
+		m.Deltas = append(m.Deltas, res.delta)
+		files = append(files, res.path)
+		logf("Made the delta update from %s for %s: %s, instead of %s", base.Version, target, formatSize(res.delta.Size), formatSize(m.Size))
 	}
 	return files, nil
 }
@@ -546,37 +644,62 @@ func deltaPath(stage, name string) (string, bool) {
 	return path, true
 }
 
-// writeDelta downloads the archive of base into work with get, checks that
-// it is signed with key, and writes the delta from it to the app in newDir,
-// the delta file (its From is base's version), to path.
-func writeDelta(get archiveGetter, key *signingKeys, base update.Archive, work, path string, file update.File, newDir string, newEntries, executables []string) (update.Delta, error) {
-	if err := os.MkdirAll(work, 0o755); err != nil {
-		return update.Delta{}, err
-	}
-	archive := filepath.Join(work, "archive.tar.gz")
-	if err := fetchSigned(get, base.URL, base.Size, base.Signature, key.ed25519.Public().(ed25519.PublicKey), archive); err != nil {
-		return update.Delta{}, err
-	}
-	f, err := os.Open(archive)
-	if err != nil {
-		return update.Delta{}, err
-	}
-	oldDir := filepath.Join(work, "app")
-	err = update.ExtractArchive(f, oldDir)
-	f.Close()
-	if err != nil {
-		return update.Delta{}, err
-	}
-	if newEntries == nil { // a bundle
-		all, _ := os.ReadDir(oldDir)
-		if len(all) != 1 || !strings.HasSuffix(all[0].Name(), ".app") {
-			return update.Delta{}, errors.New("its archive holds no app bundle")
+// maxInMemoryArchive is the largest earlier-version archive held in memory
+// while making a delta. Larger archives stream through a temporary file.
+const maxInMemoryArchive = 128 << 20
+
+// writeDelta downloads the archive of base with get, checks that it is
+// signed with key, and writes the delta from it to target (its From is
+// base's version) to path.
+func writeDelta(get archiveGetter, key *signingKeys, base update.Archive, idx int, getWorkDir func() (string, error), path string, file update.File, getTarget func() (*update.DeltaTarget, error), bundle bool) (update.Delta, error) {
+	pub := key.ed25519.Public().(ed25519.PublicKey)
+	var (
+		oldTree *update.OldTree
+		target  *update.DeltaTarget
+		err     error
+	)
+	// Start the HTTP request immediately so it overlaps with LoadDeltaTarget.
+	if base.Size >= 0 && base.Size <= maxInMemoryArchive {
+		oldTree, err = fetchSignedOldTree(get, base.URL, base.Size, base.Signature, pub, bundle, getTarget)
+		if err != nil {
+			return update.Delta{}, err
 		}
-		oldDir = filepath.Join(oldDir, all[0].Name())
+	} else {
+		workRoot, err := getWorkDir()
+		if err != nil {
+			return update.Delta{}, err
+		}
+		work := filepath.Join(workRoot, strconv.Itoa(idx))
+		if err := os.MkdirAll(work, 0o755); err != nil {
+			return update.Delta{}, err
+		}
+		archive := filepath.Join(work, "archive.tar.gz")
+		if err := fetchSigned(get, base.URL, base.Size, base.Signature, pub, archive); err != nil {
+			return update.Delta{}, err
+		}
+		target, err = getTarget()
+		if err != nil {
+			return update.Delta{}, err
+		}
+		f, err := os.Open(archive)
+		if err != nil {
+			return update.Delta{}, err
+		}
+		oldTree, err = update.LoadOldTreeFromArchive(bufio.NewReaderSize(f, 256<<10), bundle, target)
+		f.Close()
+		if err != nil {
+			return update.Delta{}, err
+		}
+	}
+	if target == nil {
+		target, err = getTarget()
+		if err != nil {
+			return update.Delta{}, err
+		}
 	}
 	file.Kind, file.From = "delta", base.Version
 	size, sig, sig2, sigs, err := writeSigned(path, key, file, func(w io.Writer) error {
-		return update.WriteDelta(w, base.Version, file.Version, oldDir, newDir, newEntries, executables...)
+		return target.WriteDelta(w, base.Version, oldTree)
 	})
 	if err != nil {
 		os.Remove(path)
@@ -720,7 +843,7 @@ var errStalled = errors.New("no data")
 // is tried again; get retries its request itself.
 func fetchSigned(get archiveGetter, u string, size int64, signature string, pub ed25519.PublicKey, path string) error {
 	for attempt := 1; ; attempt++ {
-		sum, retry, err := fetchOnce(get, u, size, path)
+		sum, retry, err := fetchOnceFile(get, u, size, path)
 		switch {
 		case err == nil && update.Verify(pub, sum, signature) != nil:
 			return fmt.Errorf("%s is not signed with the key of updates.publicKey", u)
@@ -733,9 +856,210 @@ func fetchSigned(get archiveGetter, u string, size int64, signature string, pub 
 	}
 }
 
-// fetchOnce downloads the size bytes of u to path, giving up when they
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+// fetchSignedOldTree streams an archive from get straight into
+// LoadOldTreeFromArchive while computing its SHA-256 and verifying its size
+// and Ed25519 signature before returning the loaded tree.
+func fetchSignedOldTree(get archiveGetter, u string, size int64, signature string, pub ed25519.PublicKey, bundle bool, getTarget func() (*update.DeltaTarget, error)) (*update.OldTree, error) {
+	for attempt := 1; ; attempt++ {
+		tree, sum, retry, err := fetchOnceOldTree(get, u, size, bundle, getTarget)
+		if sum != nil && update.Verify(pub, sum, signature) != nil {
+			return nil, fmt.Errorf("%s is not signed with the key of updates.publicKey", u)
+		}
+		switch {
+		case err == nil:
+			return tree, nil
+		case !retry || attempt == fetchAttempts:
+			return nil, err
+		}
+		delay := time.Duration(attempt) * time.Second
+		warnf("Retrying %s in %s: %v", u, delay, err)
+		updateRetryWait(delay)
+	}
+}
+
+// asyncReader decouples HTTP + SHA-256 reading from gzip decompression so
+// both run concurrently on separate cores while reusing bounded buffers.
+type asyncReader struct {
+	ch   chan asyncChunk
+	free chan []byte
+	done chan struct{}
+	buf  []byte
+	cur  []byte
+	err  error
+}
+
+type asyncChunk struct {
+	buf  []byte
+	data []byte
+	err  error
+}
+
+func newAsyncReader(r io.Reader) *asyncReader {
+	const (
+		bufSize = 64 << 10
+		numBufs = 10
+	)
+	ar := &asyncReader{
+		ch:   make(chan asyncChunk, numBufs),
+		free: make(chan []byte, numBufs),
+		done: make(chan struct{}),
+	}
+	for range numBufs {
+		ar.free <- make([]byte, bufSize)
+	}
+	go func() {
+		defer close(ar.ch)
+		for {
+			var buf []byte
+			select {
+			case buf = <-ar.free:
+			case <-ar.done:
+				return
+			}
+			n, err := r.Read(buf)
+			if n > 0 {
+				select {
+				case ar.ch <- asyncChunk{buf: buf, data: buf[:n]}:
+				case <-ar.done:
+					return
+				}
+			}
+			if err != nil {
+				select {
+				case ar.ch <- asyncChunk{err: err}:
+				case <-ar.done:
+				}
+				return
+			}
+		}
+	}()
+	return ar
+}
+
+func (a *asyncReader) next() error {
+	if a.buf != nil {
+		select {
+		case a.free <- a.buf:
+		case <-a.done:
+		}
+		a.buf = nil
+	}
+	if a.err != nil {
+		return a.err
+	}
+	c, ok := <-a.ch
+	if !ok {
+		return io.EOF
+	}
+	a.buf = c.buf
+	a.cur = c.data
+	if c.err != nil {
+		a.err = c.err
+		if len(a.cur) == 0 {
+			return a.err
+		}
+	}
+	return nil
+}
+
+func (a *asyncReader) Read(p []byte) (int, error) {
+	for len(a.cur) == 0 {
+		if err := a.next(); err != nil {
+			return 0, err
+		}
+	}
+	n := copy(p, a.cur)
+	a.cur = a.cur[n:]
+	return n, nil
+}
+
+func (a *asyncReader) ReadByte() (byte, error) {
+	for len(a.cur) == 0 {
+		if err := a.next(); err != nil {
+			return 0, err
+		}
+	}
+	b := a.cur[0]
+	a.cur = a.cur[1:]
+	return b, nil
+}
+
+func (a *asyncReader) Close() {
+	select {
+	case <-a.done:
+	default:
+		close(a.done)
+	}
+}
+
+func fetchOnceOldTree(get archiveGetter, u string, size int64, bundle bool, getTarget func() (*update.DeltaTarget, error)) (*update.OldTree, []byte, bool, error) {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	ctx, stop := context.WithTimeout(ctx, fetchTimeout)
+	defer stop()
+	resp, err := get(ctx, u)
+	if err != nil {
+		return nil, nil, false, downloadError(u, false, err)
+	}
+	defer resp.Body.Close()
+	target, err := getTarget()
+	if err != nil {
+		return nil, nil, false, err
+	}
+	stall := time.AfterFunc(fetchStall, func() { cancel(errStalled) })
+	defer stall.Stop()
+	stalled := func() bool { return errors.Is(context.Cause(ctx), errStalled) }
+
+	sum := sha256.New()
+	body := &progressReader{io.LimitReader(resp.Body, size+1), func() { stall.Reset(fetchStall) }}
+	cr := &countingReader{r: io.TeeReader(body, sum)}
+	ar := newAsyncReader(cr)
+	defer ar.Close()
+
+	tree, loadErr := update.LoadOldTreeFromArchive(ar, bundle, target)
+	_, drainErr := io.Copy(io.Discard, ar)
+	if drainErr != nil {
+		return nil, nil, stalled() || networkError(ctx, drainErr), downloadError(u, stalled(), drainErr)
+	}
+	if cr.n != size {
+		if loadErr != nil && (stalled() || networkError(ctx, loadErr)) {
+			return nil, nil, true, downloadError(u, stalled(), loadErr)
+		}
+		return nil, nil, false, fmt.Errorf("%s has %d bytes, not %d", u, cr.n, size)
+	}
+	digest := sum.Sum(nil)
+	if loadErr != nil {
+		return nil, digest, false, loadErr
+	}
+	return tree, digest, false, nil
+}
+
+func fetchOnceFile(get archiveGetter, u string, size int64, path string) ([]byte, bool, error) {
+	f, err := os.Create(path)
+	if err != nil {
+		return nil, false, err
+	}
+	sum, retry, err := fetchOnce(get, u, size, f)
+	if cerr := f.Close(); err == nil && cerr != nil {
+		return nil, false, downloadError(u, false, cerr)
+	}
+	return sum, retry, err
+}
+
+// fetchOnce downloads the size bytes of u to dst, giving up when they
 // stall once the response has come, and returns their SHA-256, or whether trying again may succeed.
-func fetchOnce(get archiveGetter, u string, size int64, path string) ([]byte, bool, error) {
+func fetchOnce(get archiveGetter, u string, size int64, dst io.Writer) ([]byte, bool, error) {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	defer cancel(nil)
 	ctx, stop := context.WithTimeout(ctx, fetchTimeout)
@@ -749,16 +1073,9 @@ func fetchOnce(get archiveGetter, u string, size int64, path string) ([]byte, bo
 	stall := time.AfterFunc(fetchStall, func() { cancel(errStalled) })
 	defer stall.Stop()
 	stalled := func() bool { return errors.Is(context.Cause(ctx), errStalled) }
-	f, err := os.Create(path)
-	if err != nil {
-		return nil, false, err
-	}
 	sum := sha256.New()
 	body := &progressReader{io.LimitReader(resp.Body, size+1), func() { stall.Reset(fetchStall) }}
-	n, err := io.Copy(io.MultiWriter(f, sum), body)
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
+	n, err := io.Copy(io.MultiWriter(dst, sum), body)
 	switch {
 	case err != nil:
 		return nil, stalled() || networkError(ctx, err), downloadError(u, stalled(), err)
